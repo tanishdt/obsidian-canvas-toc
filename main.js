@@ -1,0 +1,673 @@
+'use strict';
+
+const { Plugin, PluginSettingTab, Setting, Platform, TFile, resolveSubpath } = require('obsidian');
+
+const DEFAULT_SETTINGS = {
+  enabled: true,
+  minItems: 1,
+  includeHeadings: true,
+  includePlainCards: true,
+  includeAttachments: true,
+  maxLevel: 6,
+  order: 'rows',
+  panelWidth: 280,
+  rightOffset: 14,
+  closeDelay: 250,
+};
+
+const POLL_MS = 250;
+const REFRESH_EVERY = 4; // re-read canvas content every 4th poll (about once a second)
+
+/** Strip markdown syntax so labels read cleanly in the sidebar. */
+function cleanText(text) {
+  return String(text)
+    .replace(/!?\[\[(?:[^\]|]*\|)?([^\]]*)\]\]/g, '$1') // wikilinks and embeds
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1') // markdown links and images
+    .replace(/<[^>]+>/g, '') // html tags
+    .replace(/(\*+|==|~~|`)/g, '') // emphasis, highlight, strike, code
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** Read ATX headings and the first plain line out of a text card. */
+function parseCardText(text) {
+  const headings = [];
+  let firstLine = '';
+  let startsWithHeading = false;
+  let fence = null;
+  const lines = String(text || '').split('\n');
+  let start = 0;
+
+  // Skip frontmatter if someone pasted a whole note into a card.
+  if (lines[0] === '---') {
+    const end = lines.indexOf('---', 1);
+    if (end > 0) start = end + 1;
+  }
+
+  for (let i = start; i < lines.length; i++) {
+    const line = lines[i];
+    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
+    if (fence) {
+      if (fenceMatch && fenceMatch[1][0] === fence[0] && fenceMatch[1].length >= fence.length) fence = null;
+      continue;
+    }
+    if (fenceMatch) {
+      fence = fenceMatch[1];
+      continue;
+    }
+    const h = line.match(/^ {0,3}(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/);
+    if (h) {
+      const label = cleanText(h[2]);
+      if (label) {
+        if (!firstLine && !headings.length) startsWithHeading = true;
+        headings.push({ text: label, level: h[1].length, line: i });
+      }
+      continue;
+    }
+    if (!firstLine) {
+      firstLine = cleanText(line.replace(/^\s*(?:>\s*)*(?:\[![^\]]*\][+-]?\s*)?(?:[-*+]\s+(?:\[.\]\s+)?|\d+[.)]\s+)?/, ''));
+    }
+  }
+  return { headings, firstLine, startsWithHeading };
+}
+
+const area = (n) => n.width * n.height;
+
+/** The smallest group that holds the centre of a node, or null. */
+function parentGroup(node, groups) {
+  const cx = node.x + node.width / 2;
+  const cy = node.y + node.height / 2;
+  let best = null;
+  for (const g of groups) {
+    if (g.id === node.id) continue;
+    if (node.type === 'group' && area(g) <= area(node)) continue;
+    if (cx < g.x || cx > g.x + g.width || cy < g.y || cy > g.y + g.height) continue;
+    if (!best || area(g) < area(best)) best = g;
+  }
+  return best;
+}
+
+/**
+ * Sort nodes the way a person reads them. Cards that roughly line up are
+ * treated as one row (or column), so a few pixels of misalignment do not
+ * scramble the order.
+ */
+function readingOrder(nodes, order) {
+  const [major, majorSize, minor] = order === 'columns' ? ['x', 'width', 'y'] : ['y', 'height', 'x'];
+  const sorted = [...nodes].sort((a, b) => a[major] - b[major] || a[minor] - b[minor]);
+  const bands = [];
+  let band = null;
+  for (const n of sorted) {
+    if (band && n[major] < band.limit) {
+      band.items.push(n);
+    } else {
+      band = { limit: n[major] + n[majorSize] / 2, items: [n] };
+      bands.push(band);
+    }
+  }
+  return bands.flatMap((b) => b.items.sort((a, c) => a[minor] - c[minor]));
+}
+
+/** Nest headings under a card entry, closing gaps left by skipped levels. */
+function pushHeadings(out, node, headings, depth) {
+  const stack = [];
+  for (const h of headings) {
+    while (stack.length && stack[stack.length - 1] >= h.level) stack.pop();
+    out.push({
+      key: `${node.id}:${h.line}`,
+      nodeId: node.id,
+      kind: 'heading',
+      text: h.text,
+      depth: depth + stack.length,
+      line: h.line,
+    });
+    stack.push(h.level);
+  }
+}
+
+function describeCard(node, settings, readFile) {
+  const max = settings.maxLevel;
+
+  if (node.type === 'text') {
+    const parsed = parseCardText(node.text);
+    if (!parsed.headings.length && !settings.includePlainCards) return null;
+    let title;
+    let titleLine = null;
+    let rest = parsed.headings;
+    if (parsed.startsWithHeading) {
+      title = rest[0].text;
+      titleLine = rest[0].line;
+      rest = rest.slice(1);
+    } else {
+      title = parsed.firstLine || (parsed.headings[0] && parsed.headings[0].text);
+    }
+    if (!title) return null;
+    return { title, titleLine, headings: rest.filter((h) => h.level <= max) };
+  }
+
+  if (node.type === 'file') {
+    const info = readFile(node.file, node.subpath);
+    const isNote = info.isNote;
+    if (!isNote && !settings.includeAttachments) return null;
+    if (isNote && !info.headings.length && !settings.includePlainCards) return null;
+    const title = node.subpath ? `${info.name} > ${node.subpath.replace(/^#\^?/, '')}` : info.name;
+    let headings = info.headings.filter((h) => h.level <= max);
+    // A note's opening heading often just repeats its file name.
+    if (headings.length && headings[0].text.toLowerCase() === info.name.toLowerCase()) {
+      headings = headings.slice(1);
+    }
+    return { title, titleLine: null, headings };
+  }
+
+  if (node.type === 'link') {
+    if (!settings.includeAttachments) return null;
+    const title = String(node.url || '').replace(/^https?:\/\/(www\.)?/, '').replace(/\/$/, '');
+    return title ? { title, titleLine: null, headings: [] } : null;
+  }
+
+  return null;
+}
+
+/** Turn canvas data into the flat, indented list shown in the sidebar. */
+function buildOutline(data, settings, readFile) {
+  const nodes = (data && data.nodes) || [];
+  const groups = nodes.filter((n) => n.type === 'group');
+  const children = new Map();
+  for (const n of nodes) {
+    const parent = parentGroup(n, groups);
+    const key = parent ? parent.id : null;
+    if (!children.has(key)) children.set(key, []);
+    children.get(key).push(n);
+  }
+
+  const out = [];
+  const visit = (parentId, depth) => {
+    for (const node of readingOrder(children.get(parentId) || [], settings.order)) {
+      if (node.type === 'group') {
+        const label = cleanText(node.label || '');
+        const at = out.length;
+        if (label) out.push({ key: node.id, nodeId: node.id, kind: 'group', text: label, depth });
+        visit(node.id, label ? depth + 1 : depth);
+        // Drop a labelled group only if it is hidden by filters and has nothing to show.
+        if (label && out.length === at + 1 && children.has(node.id)) out.pop();
+        continue;
+      }
+      const card = describeCard(node, settings, readFile);
+      if (!card) continue;
+      out.push({ key: node.id, nodeId: node.id, kind: 'card', text: card.title, depth, line: card.titleLine });
+      if (settings.includeHeadings) pushHeadings(out, node, card.headings, depth + 1);
+    }
+  };
+  visit(null, 0);
+  return out;
+}
+
+/** The node the viewport is looking at: a card under the centre, else the nearest one. */
+function nodeAt(nodes, x, y, listed) {
+  let best = null;
+  let bestScore = null;
+  for (const n of nodes) {
+    if (!listed.has(n.id)) continue;
+    const dx = Math.max(n.x - x, 0, x - (n.x + n.width));
+    const dy = Math.max(n.y - y, 0, y - (n.y + n.height));
+    // Order of preference: card under centre, group under centre, nearest node.
+    const inside = dx === 0 && dy === 0;
+    const score = inside ? [n.type === 'group' ? 1 : 0, area(n)] : [2, dx * dx + dy * dy];
+    if (!bestScore || score[0] < bestScore[0] || (score[0] === bestScore[0] && score[1] < bestScore[1])) {
+      best = n;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
+class CanvasTocController {
+  constructor(plugin, view) {
+    this.plugin = plugin;
+    this.view = view;
+    this.items = [];
+    this.nodes = [];
+    this.signature = null;
+    this.activeIdx = -1;
+    this.open = false;
+    this.closeTimer = null;
+    this.jumpTimers = [];
+    this.hold = null;
+    this.ticks = 0;
+
+    this.onOutside = (e) => {
+      if (this.open && !this.root.contains(e.target)) this.setOpen(false);
+    };
+
+    this.build();
+    this.attach();
+    this.applyStyle();
+    this.update();
+  }
+
+  build() {
+    this.root = createDiv({ cls: 'ctoc is-empty' });
+    this.rail = this.root.createDiv({ cls: 'ctoc-rail' });
+    this.panel = this.root.createDiv({ cls: 'ctoc-panel' });
+    this.list = this.panel.createDiv({ cls: 'ctoc-list' });
+
+    const enter = () => {
+      clearTimeout(this.closeTimer);
+      if (!Platform.isMobile) this.setOpen(true);
+    };
+    const leave = () => {
+      if (Platform.isMobile) return;
+      clearTimeout(this.closeTimer);
+      this.closeTimer = setTimeout(() => this.setOpen(false), this.plugin.settings.closeDelay);
+    };
+    for (const el of [this.rail, this.panel]) {
+      el.addEventListener('mouseenter', enter);
+      el.addEventListener('mouseleave', leave);
+      // Keep the canvas from panning, zooming or deselecting underneath the TOC.
+      for (const type of ['wheel', 'pointerdown', 'mousedown', 'touchstart', 'touchmove', 'dblclick', 'contextmenu']) {
+        el.addEventListener(type, (e) => e.stopPropagation(), { passive: true });
+      }
+    }
+
+    this.rail.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (Platform.isMobile && !this.open) {
+        this.setOpen(true);
+        return;
+      }
+      const tick = e.target.closest('.ctoc-tick');
+      if (tick) this.jump(Number(tick.dataset.idx));
+    });
+
+    this.panel.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const item = e.target.closest('.ctoc-item');
+      if (!item) return;
+      this.jump(Number(item.dataset.idx));
+      if (Platform.isMobile) this.setOpen(false);
+    });
+  }
+
+  attach() {
+    this.host = this.view.contentEl;
+    this.host.classList.add('ctoc-host');
+    this.host.appendChild(this.root);
+    this.doc = this.host.ownerDocument;
+    this.doc.addEventListener('pointerdown', this.onOutside, true);
+  }
+
+  detach() {
+    this.doc.removeEventListener('pointerdown', this.onOutside, true);
+  }
+
+  ensureAttached() {
+    const moved = this.root.parentElement !== this.view.contentEl || this.doc !== this.view.contentEl.ownerDocument;
+    if (moved) {
+      this.detach();
+      this.attach();
+    }
+  }
+
+  applyStyle() {
+    this.root.style.setProperty('--ctoc-panel-width', `${this.plugin.settings.panelWidth}px`);
+    this.root.style.setProperty('--ctoc-right', `${this.plugin.settings.rightOffset}px`);
+  }
+
+  setOpen(value) {
+    this.open = value;
+    this.root.classList.toggle('is-open', value);
+    if (value) this.keepActiveVisible();
+  }
+
+  update() {
+    const canvas = this.view.canvas;
+    if (!canvas || typeof canvas.getData !== 'function') return;
+    const data = canvas.getData();
+    this.nodes = (data && data.nodes) || [];
+    const items = buildOutline(data, this.plugin.settings, (path, subpath) => this.plugin.readFile(path, subpath));
+    const sig = JSON.stringify(items) + '|' + this.plugin.settings.minItems;
+    if (sig !== this.signature) {
+      const activeKey = this.items[this.activeIdx] && this.items[this.activeIdx].key;
+      this.signature = sig;
+      this.items = items;
+      this.activeIdx = items.findIndex((i) => i.key === activeKey);
+      this.render();
+    }
+    this.updateActive();
+  }
+
+  render() {
+    const n = this.items.length;
+    const visible = n > 0 && n >= this.plugin.settings.minItems;
+    this.root.classList.toggle('is-empty', !visible);
+    this.rail.empty();
+    this.list.empty();
+    if (!visible) return;
+
+    const hostH = this.view.contentEl.clientHeight || 600;
+    const tickH = Math.max(4, Math.min(12, Math.floor((hostH * 0.6) / n)));
+    this.root.style.setProperty('--ctoc-tick-h', `${tickH}px`);
+
+    this.items.forEach((item, i) => {
+      const tick = this.rail.createDiv({ cls: `ctoc-tick ctoc-d-${Math.min(item.depth, 3)}` });
+      tick.dataset.idx = String(i);
+
+      const row = this.list.createDiv({ cls: `ctoc-item is-${item.kind}`, text: item.text });
+      row.dataset.idx = String(i);
+      row.style.setProperty('--ctoc-depth', String(Math.min(item.depth, 6)));
+      row.setAttribute('role', 'button');
+      row.setAttribute('title', item.text);
+    });
+    this.paintActive();
+  }
+
+  /** Called on a timer while the canvas is on screen. */
+  tick() {
+    this.ticks += 1;
+    if (this.ticks % REFRESH_EVERY === 0) this.update();
+    else this.updateActive();
+  }
+
+  updateActive() {
+    const canvas = this.view.canvas;
+    if (!canvas || !this.items.length) return;
+    const { x, y } = canvas;
+    if (typeof x !== 'number' || typeof y !== 'number') return;
+
+    // After a click, keep the clicked entry lit until the user moves away.
+    if (this.hold) {
+      if (Date.now() < this.hold.until) return;
+      if (this.hold.x === undefined) {
+        this.hold.x = x;
+        this.hold.y = y;
+        return;
+      }
+      if (Math.abs(this.hold.x - x) < 2 && Math.abs(this.hold.y - y) < 2) return;
+      this.hold = null;
+    }
+
+    const node = nodeAt(this.nodes, x, y, new Set(this.items.map((i) => i.nodeId)));
+    const idx = node ? this.items.findIndex((i) => i.nodeId === node.id) : -1;
+    if (idx !== this.activeIdx) {
+      this.activeIdx = idx;
+      this.paintActive();
+      this.keepActiveVisible();
+    }
+  }
+
+  paintActive() {
+    for (const container of [this.rail, this.list]) {
+      container.querySelectorAll('.is-active').forEach((el) => el.classList.remove('is-active'));
+      const el = container.children[this.activeIdx];
+      if (el) el.classList.add('is-active');
+    }
+  }
+
+  keepActiveVisible() {
+    for (const [box, container] of [[this.rail, this.rail], [this.panel, this.list]]) {
+      const el = container.children[this.activeIdx];
+      if (!el) continue;
+      const boxRect = box.getBoundingClientRect();
+      const rect = el.getBoundingClientRect();
+      if (rect.top < boxRect.top + 8) box.scrollTop -= boxRect.top + 8 - rect.top;
+      else if (rect.bottom > boxRect.bottom - 8) box.scrollTop += rect.bottom - boxRect.bottom + 8;
+    }
+  }
+
+  step(delta) {
+    const n = this.items.length;
+    if (!n) return;
+    const from = this.activeIdx < 0 ? (delta > 0 ? -1 : 0) : this.activeIdx;
+    this.jump((from + delta + n) % n);
+  }
+
+  jump(idx) {
+    const item = this.items[idx];
+    const canvas = this.view.canvas;
+    if (!item || !canvas) return;
+    const node = canvas.nodes && canvas.nodes.get(item.nodeId);
+    if (!node) return;
+
+    this.activeIdx = idx;
+    this.hold = { until: Date.now() + 900 };
+    this.paintActive();
+    this.keepActiveVisible();
+    this.clearJumpTimers();
+
+    const pad = Math.max(40, Math.max(node.width, node.height) * 0.08);
+    const bbox = {
+      minX: node.x - pad,
+      minY: node.y - pad,
+      maxX: node.x + node.width + pad,
+      maxY: node.y + node.height + pad,
+    };
+    if (typeof canvas.zoomToBbox === 'function') {
+      canvas.zoomToBbox(bbox);
+    } else if (typeof canvas.zoomToSelection === 'function') {
+      canvas.selectOnly(node);
+      canvas.zoomToSelection();
+    }
+
+    if (typeof item.line === 'number') this.scrollCard(node, item);
+  }
+
+  /** Scroll inside a card to a heading. Cards render lazily, so retry briefly. */
+  scrollCard(node, item) {
+    let done = false;
+    const attempt = () => {
+      if (done) return;
+      const el = node.nodeEl || node.containerEl;
+      const target =
+        el &&
+        Array.from(el.querySelectorAll('h1, h2, h3, h4, h5, h6')).find(
+          (h) => cleanText(h.getAttribute('data-heading') || h.textContent) === item.text
+        );
+      const scroller = target && target.closest('.markdown-preview-view');
+      if (scroller && scroller.offsetHeight) {
+        const box = scroller.getBoundingClientRect();
+        const scale = box.height / scroller.offsetHeight || 1;
+        scroller.scrollTop += (target.getBoundingClientRect().top - box.top) / scale - 8;
+        done = true;
+        return;
+      }
+      // The heading is not in the DOM yet: ask the preview to scroll by line.
+      const preview = node.child && node.child.previewMode;
+      if (preview && typeof preview.applyScroll === 'function') {
+        try {
+          preview.applyScroll(item.line);
+        } catch (e) {
+          /* card not ready yet */
+        }
+      }
+    };
+    this.jumpTimers = [100, 450, 900].map((ms) => setTimeout(attempt, ms));
+  }
+
+  clearJumpTimers() {
+    this.jumpTimers.forEach(clearTimeout);
+    this.jumpTimers = [];
+  }
+
+  destroy() {
+    clearTimeout(this.closeTimer);
+    this.clearJumpTimers();
+    this.detach();
+    this.host.classList.remove('ctoc-host');
+    this.root.remove();
+  }
+}
+
+class CanvasTocPlugin extends Plugin {
+  async onload() {
+    await this.loadSettings();
+    this.controllers = new Map();
+
+    this.addSettingTab(new CanvasTocSettingTab(this.app, this));
+
+    this.addCommand({
+      id: 'toggle',
+      name: 'Toggle canvas table of contents',
+      callback: async () => {
+        this.settings.enabled = !this.settings.enabled;
+        await this.saveSettings();
+        this.sync();
+      },
+    });
+    for (const [id, name, delta] of [
+      ['next-item', 'Go to next item', 1],
+      ['previous-item', 'Go to previous item', -1],
+    ]) {
+      this.addCommand({
+        id,
+        name,
+        checkCallback: (checking) => {
+          const leaf = this.app.workspace.activeLeaf;
+          const controller = leaf && this.controllers.get(leaf.view);
+          if (!controller) return false;
+          if (!checking) controller.step(delta);
+          return true;
+        },
+      });
+    }
+
+    const sync = () => this.sync();
+    this.registerEvent(this.app.workspace.on('layout-change', sync));
+    this.registerEvent(this.app.workspace.on('file-open', sync));
+    this.registerEvent(this.app.workspace.on('active-leaf-change', sync));
+    this.registerInterval(
+      window.setInterval(() => {
+        for (const c of this.controllers.values()) {
+          if (c.view.contentEl.offsetParent !== null) c.tick();
+        }
+      }, POLL_MS)
+    );
+    this.app.workspace.onLayoutReady(sync);
+  }
+
+  /** Headings and display name for a file card. */
+  readFile(path, subpath) {
+    const file = this.app.vault.getAbstractFileByPath(path);
+    const fallback = String(path || '').split('/').pop().replace(/\.md$/, '');
+    if (!(file instanceof TFile)) return { name: fallback, isNote: false, headings: [] };
+    if (file.extension !== 'md') return { name: file.name, isNote: false, headings: [] };
+
+    const cache = this.app.metadataCache.getFileCache(file);
+    let headings = (cache && cache.headings) || [];
+    let offset = 0;
+    if (subpath && cache) {
+      // A card can embed one section of a note: list only what is inside it.
+      const found = resolveSubpath(cache, subpath);
+      if (found && found.type === 'heading') {
+        offset = found.start.line;
+        const end = found.end ? found.end.line : Infinity;
+        headings = headings.filter((h) => h.position.start.line > offset && h.position.start.line < end);
+      } else {
+        headings = [];
+      }
+    }
+    return {
+      name: file.basename,
+      isNote: true,
+      headings: headings
+        .map((h) => ({ text: cleanText(h.heading), level: h.level, line: h.position.start.line - offset }))
+        .filter((h) => h.text),
+    };
+  }
+
+  sync() {
+    const live = new Set();
+    if (this.settings.enabled) {
+      for (const leaf of this.app.workspace.getLeavesOfType('canvas')) {
+        const view = leaf.view;
+        if (!view || !view.canvas) continue; // deferred tab, picked up once loaded
+        live.add(view);
+        const c = this.controllers.get(view);
+        if (!c) {
+          this.controllers.set(view, new CanvasTocController(this, view));
+        } else {
+          c.ensureAttached();
+          c.update();
+        }
+      }
+    }
+    for (const [view, c] of this.controllers) {
+      if (!live.has(view)) {
+        c.destroy();
+        this.controllers.delete(view);
+      }
+    }
+  }
+
+  refreshAll() {
+    for (const c of this.controllers.values()) {
+      c.applyStyle();
+      c.signature = null;
+      c.update();
+    }
+  }
+
+  onunload() {
+    for (const c of this.controllers.values()) c.destroy();
+    this.controllers.clear();
+  }
+
+  async loadSettings() {
+    this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+  }
+
+  async saveSettings() {
+    await this.saveData(this.settings);
+  }
+}
+
+class CanvasTocSettingTab extends PluginSettingTab {
+  constructor(app, plugin) {
+    super(app, plugin);
+    this.plugin = plugin;
+  }
+
+  display() {
+    const { containerEl } = this;
+    containerEl.empty();
+    const s = this.plugin.settings;
+
+    const set = async (key, value) => {
+      s[key] = value;
+      await this.plugin.saveSettings();
+      if (key === 'enabled') this.plugin.sync();
+      else this.plugin.refreshAll();
+    };
+    const toggle = (key, name, desc) =>
+      new Setting(containerEl)
+        .setName(name)
+        .setDesc(desc)
+        .addToggle((t) => t.setValue(s[key]).onChange((v) => set(key, v)));
+    const slider = (key, name, desc, min, max, step) =>
+      new Setting(containerEl)
+        .setName(name)
+        .setDesc(desc)
+        .addSlider((sl) => sl.setLimits(min, max, step).setValue(s[key]).setDynamicTooltip().onChange((v) => set(key, v)));
+
+    toggle('enabled', 'Enable table of contents', 'Show the rail on every canvas.');
+    new Setting(containerEl)
+      .setName('Order')
+      .setDesc('How cards are sorted, based on where they sit on the canvas.')
+      .addDropdown((d) =>
+        d
+          .addOption('rows', 'Row by row (left to right, then down)')
+          .addOption('columns', 'Column by column (top to bottom, then right)')
+          .setValue(s.order)
+          .onChange((v) => set('order', v))
+      );
+    toggle('includeHeadings', 'Show headings inside cards', 'List the headings of text cards and note cards.');
+    toggle('includePlainCards', 'Show cards without headings', 'Use the first line, or the note name, as the label.');
+    toggle('includeAttachments', 'Show attachments and web links', 'Images, PDFs, other files and link cards.');
+    slider('maxLevel', 'Deepest heading level', 'Headings deeper than this are left out.', 1, 6, 1);
+    slider('minItems', 'Minimum entries', 'Hide the rail on canvases with fewer entries than this.', 1, 10, 1);
+    slider('panelWidth', 'Sidebar width', 'Width of the hover sidebar in pixels.', 180, 460, 10);
+    slider('rightOffset', 'Distance from right edge', 'Move the rail left if it overlaps something.', 0, 60, 1);
+    slider('closeDelay', 'Close delay', 'How long the sidebar stays open after the pointer leaves, in milliseconds.', 0, 1000, 50);
+  }
+}
+
+module.exports = CanvasTocPlugin;

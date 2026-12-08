@@ -1,0 +1,10 @@
+{
+  "id": "notion-toc-canvas",
+  "name": "Notion TOC for Canvas",
+  "version": "1.0.0",
+  "minAppVersion": "1.4.0",
+  "description": "A Notion-style table of contents for Canvas: lists groups, cards and headings, and zooms to whatever you click.",
+  "author": "Tanish Vijay",
+  "authorUrl": "https://tanish.digital",
+  "isDesktopOnly": false
+}

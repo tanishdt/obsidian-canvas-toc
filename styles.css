@@ -1,0 +1,146 @@
+/* Notion TOC for Canvas: right-edge rail that expands into an outline */
+
+.ctoc-host {
+  position: relative;
+}
+
+.ctoc {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: var(--ctoc-right, 14px);
+  width: 28px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  pointer-events: none;
+  z-index: 20;
+}
+
+.ctoc.is-empty {
+  display: none;
+}
+
+/* ---------- Rail ---------- */
+
+.ctoc-rail {
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  max-height: 60%;
+  overflow: hidden;
+  padding: 10px 6px;
+  cursor: pointer;
+}
+
+.ctoc-tick {
+  height: var(--ctoc-tick-h, 12px);
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex: 0 0 auto;
+}
+
+.ctoc-tick::after {
+  content: '';
+  display: block;
+  width: 18px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--text-faint);
+  opacity: 0.55;
+  transition: background-color 0.15s ease, opacity 0.15s ease, width 0.15s ease;
+}
+
+.ctoc-tick.ctoc-d-1::after { width: 12px; }
+.ctoc-tick.ctoc-d-2::after { width: 8px; }
+.ctoc-tick.ctoc-d-3::after { width: 6px; }
+
+.ctoc-rail:hover .ctoc-tick::after {
+  opacity: 0.8;
+}
+
+.ctoc-tick.is-active::after {
+  background: var(--text-normal);
+  opacity: 1;
+}
+
+/* ---------- Sidebar panel ---------- */
+
+.ctoc-panel {
+  position: absolute;
+  top: 50%;
+  right: -8px;
+  width: var(--ctoc-panel-width, 260px);
+  max-width: calc(100vw - 48px);
+  max-height: 60%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 8px 6px;
+  box-sizing: border-box;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  box-shadow: var(--shadow-l);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translate(8px, -50%);
+  transition: opacity 0.15s ease, transform 0.15s ease, visibility 0s linear 0.15s;
+}
+
+.ctoc.is-open .ctoc-panel {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translate(0, -50%);
+  transition: opacity 0.15s ease, transform 0.15s ease, visibility 0s;
+}
+
+.ctoc-panel::-webkit-scrollbar {
+  width: 6px;
+}
+
+.ctoc-item {
+  padding: 4px 8px 4px calc(8px + var(--ctoc-depth, 0) * 14px);
+  font-size: var(--font-ui-small);
+  line-height: 1.35;
+  color: var(--text-muted);
+  border-radius: var(--radius-s);
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  user-select: none;
+}
+
+.ctoc-item.is-group {
+  color: var(--text-normal);
+  font-weight: 600;
+}
+
+.ctoc-item.is-card {
+  color: var(--text-normal);
+}
+
+.ctoc-item.is-heading {
+  color: var(--text-muted);
+}
+
+.ctoc-item:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+
+.ctoc-item.is-active {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+  box-shadow: inset 2px 0 0 var(--text-accent);
+}
+
+@media print {
+  .ctoc {
+    display: none;
+  }
+}

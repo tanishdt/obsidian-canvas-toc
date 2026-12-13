@@ -16,6 +16,17 @@ const DEFAULT_SETTINGS = {
 };
 
 const POLL_MS = 250;
+const SAME_ZOOM_DELTA = 0.01; // Obsidian rounds near-zero zoom deltas.
+
+function viewportOf(canvas, target = false) {
+  return target
+    ? { x: canvas.tx, y: canvas.ty, zoom: canvas.tZoom }
+    : { x: canvas.x, y: canvas.y, zoom: canvas.zoom };
+}
+
+function isViewportValid(viewport) {
+  return [viewport.x, viewport.y, viewport.zoom].every(Number.isFinite);
+}
 const REFRESH_EVERY = 4; // re-read canvas content every 4th poll (about once a second)
 
 /** Strip markdown syntax so labels read cleanly in the sidebar. */
@@ -232,6 +243,7 @@ class CanvasTocController {
     this.open = false;
     this.closeTimer = null;
     this.jumpTimers = [];
+    this.glide = null;
     this.hold = null;
     this.ticks = 0;
 
@@ -433,7 +445,9 @@ class CanvasTocController {
     this.paintActive();
     this.keepActiveVisible();
     this.clearJumpTimers();
+    this.stopGlide();
 
+    const start = viewportOf(canvas);
     const pad = Math.max(40, Math.max(node.width, node.height) * 0.08);
     const bbox = {
       minX: node.x - pad,
@@ -448,7 +462,64 @@ class CanvasTocController {
       canvas.zoomToSelection();
     }
 
+    this.glideAtSameZoom(canvas, start, viewportOf(canvas, true));
     if (typeof item.line === 'number') this.scrollCard(node, item);
+  }
+
+  /** Canvas snaps when the fitted zoom is unchanged. Ease that pan ourselves. */
+  glideAtSameZoom(canvas, start, end) {
+    const win = this.doc.defaultView;
+    const wrapper = canvas.wrapperEl;
+    if (!win || !wrapper || typeof canvas.setViewport !== 'function' ||
+        !isViewportValid(start) || !isViewportValid(end) ||
+        Math.abs(start.zoom - end.zoom) >= SAME_ZOOM_DELTA ||
+        win.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+
+    const distance = Math.hypot(end.x - start.x, end.y - start.y) * Math.pow(2, start.zoom);
+    if (distance < 1) return;
+    const duration = Math.min(540, 320 + distance * 0.09);
+    const begun = win.performance.now();
+    const file = this.view.file;
+    let last = start;
+    let frame = null;
+    const events = ['pointerdown', 'wheel', 'touchstart'];
+    const options = { capture: true, passive: true };
+    const stop = () => {
+      if (frame !== null) win.cancelAnimationFrame(frame);
+      for (const type of events) wrapper.removeEventListener(type, stop, options);
+      if (this.glide === stop) this.glide = null;
+    };
+
+    // The native fit calculates the target synchronously. Restore the starting
+    // target before Canvas renders its first frame so it cannot snap ahead.
+    canvas.tx = start.x;
+    canvas.ty = start.y;
+    canvas.tZoom = start.zoom;
+    for (const type of events) wrapper.addEventListener(type, stop, options);
+    this.glide = stop;
+
+    const animate = (now) => {
+      const target = viewportOf(canvas, true);
+      if (this.view.canvas !== canvas || this.view.file !== file ||
+          target.x !== last.x || target.y !== last.y || target.zoom !== last.zoom) {
+        stop();
+        return;
+      }
+      const progress = Math.max(0, Math.min(1, (now - begun) / duration));
+      const eased = progress < 0.5 ? 4 * progress ** 3 : 1 - (-2 * progress + 2) ** 3 / 2;
+      const mix = (a, b) => a + (b - a) * eased;
+      last = progress === 1 ? end : {
+        x: mix(start.x, end.x), y: mix(start.y, end.y), zoom: mix(start.zoom, end.zoom),
+      };
+      canvas.setViewport(last.x, last.y, last.zoom);
+      if (progress < 1) frame = win.requestAnimationFrame(animate);
+      else stop();
+    };
+    frame = win.requestAnimationFrame(animate);
+  }
+
+  stopGlide() {
+    if (this.glide) this.glide();
   }
 
   /** Scroll inside a card to a heading. Cards render lazily, so retry briefly. */
@@ -491,6 +562,7 @@ class CanvasTocController {
   destroy() {
     clearTimeout(this.closeTimer);
     this.clearJumpTimers();
+    this.stopGlide();
     this.detach();
     this.host.classList.remove('ctoc-host');
     this.root.remove();

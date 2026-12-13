@@ -1,6 +1,6 @@
 # Notion TOC for Canvas
 
-An Obsidian plugin that lists groups, cards, and headings in a Canvas outline. Select an item to zoom to it.
+An Obsidian plugin that lists groups, cards, and headings in a Canvas outline. Select an item to glide to it, even when the zoom level stays the same. If your system prefers reduced motion, the plugin leaves same-zoom navigation to Obsidian.
 
 ## Usage guide
 

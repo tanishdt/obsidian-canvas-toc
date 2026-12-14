@@ -2,6 +2,16 @@
 
 An Obsidian plugin that lists groups, cards, and headings in a Canvas outline. Select an item to glide to it, even when the zoom level stays the same. If your system prefers reduced motion, the plugin leaves same-zoom navigation to Obsidian.
 
+## Latest release
+
+[1.1.0](https://github.com/tanishdt/obsidian-canvas-toc/releases/tag/1.1.0)
+
+Click the **pencil** beside **Contents** to arrange or nest entries. The custom outline is saved per Canvas and never moves the cards themselves. [See the drag-and-drop controls](#customize-the-order-on-a-canvas).
+
+## Install with BRAT
+
+In Obsidian, run **BRAT: Add a beta plugin for testing** and enter `tanishdt/obsidian-canvas-toc`. Select the latest release and enable **Notion TOC for Canvas**.
+
 ## Usage guide
 
 [How to navigate large Canvas boards](https://tools.tanish.digital/blog/obsidian/obsidian-canvas-toc/navigate-large-canvas-boards/) explains how to use the outline to jump between cards on a busy board.

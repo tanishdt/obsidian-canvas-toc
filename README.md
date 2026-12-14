@@ -5,3 +5,7 @@ An Obsidian plugin that lists groups, cards, and headings in a Canvas outline. S
 ## Usage guide
 
 [How to navigate large Canvas boards](https://tools.tanish.digital/blog/obsidian/obsidian-canvas-toc/navigate-large-canvas-boards/) explains how to use the outline to jump between cards on a busy board.
+
+## Reuse and attribution
+
+This plugin was created by [Tanish Vijay](https://tanish.digital/). For reuse you have permission for, credit Tanish Vijay and keep existing copyright notices. This note does not grant permission to reuse the code.

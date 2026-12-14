@@ -1,0 +1,30 @@
+name: Publish Canvas TOC 1.1.0
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release-1.1.0.yml']
+permissions:
+  contents: write
+concurrency: canvas-toc-release-1.1.0
+jobs:
+  release:
+    if: github.repository == 'tanishdt/obsidian-canvas-toc' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Check the release
+        run: |
+          node -e 'if(require("./manifest.json").version!=="1.1.0") process.exit(1)'
+          node --check main.js
+          node --test
+          test -s styles.css
+      - name: Publish the Obsidian install files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view 1.1.0 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then exit 0; fi
+          gh release create 1.1.0 main.js manifest.json styles.css --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Notion TOC for Canvas 1.1.0" --latest --notes 'Use the pencil in the Canvas TOC to drag and nest entries. Custom layouts are saved per Canvas without moving cards. Update through BRAT.'

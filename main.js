@@ -1,6 +1,6 @@
 'use strict';
 
-const { Plugin, PluginSettingTab, Setting, Platform, TFile, resolveSubpath } = require('obsidian');
+const { Plugin, PluginSettingTab, Setting, Platform, TFile, resolveSubpath, setIcon, Notice } = require('obsidian');
 
 const DEFAULT_SETTINGS = {
   enabled: true,
@@ -122,10 +122,13 @@ function readingOrder(nodes, order) {
 /** Nest headings under a card entry, closing gaps left by skipped levels. */
 function pushHeadings(out, node, headings, depth) {
   const stack = [];
+  const occurrences = new Map();
   for (const h of headings) {
+    const count = (occurrences.get(h.text) || 0) + 1;
+    occurrences.set(h.text, count);
     while (stack.length && stack[stack.length - 1] >= h.level) stack.pop();
     out.push({
-      key: `${node.id}:${h.line}`,
+      key: `heading:${JSON.stringify([node.id, h.text, count])}`,
       nodeId: node.id,
       kind: 'heading',
       text: h.text,
@@ -213,6 +216,77 @@ function buildOutline(data, settings, readFile) {
   return out;
 }
 
+/** Convert automatic indentation into parent IDs, independent of Canvas geometry. */
+function outlineRecords(items) {
+  const stack = [];
+  return items.map(({ key, depth }) => {
+    stack.length = depth;
+    const record = { key, parent: stack[depth - 1] ?? null };
+    stack.push(key);
+    return record;
+  });
+}
+
+function belongsUnder(parents, key, ancestor) {
+  const seen = new Set();
+  while (key !== null && key !== undefined && !seen.has(key)) {
+    if (key === ancestor) return true;
+    seen.add(key);
+    key = parents.get(key);
+  }
+  return false;
+}
+
+function applyOutlineOrder(items, saved) {
+  if (!Array.isArray(saved)) return items;
+  const entries = new Map(items.map((item) => [item.key, item]));
+  const automatic = outlineRecords(items);
+  const parents = new Map(automatic.map(({ key, parent }) => [key, parent]));
+  const order = new Set();
+  for (const record of saved) {
+    if (record && entries.has(record.key) && (record.parent === null || entries.has(record.parent))) {
+      parents.set(record.key, null);
+    }
+  }
+  for (const record of saved) {
+    if (!record || !entries.has(record.key) || order.has(record.key)) continue;
+    const { key, parent } = record;
+    order.add(key);
+    if ((parent === null || entries.has(parent)) && !belongsUnder(parents, parent, key)) {
+      parents.set(key, parent);
+    }
+  }
+  for (const { key } of automatic) order.add(key);
+  const children = new Map();
+  for (const key of order) {
+    const parent = parents.get(key);
+    if (!children.has(parent)) children.set(parent, []);
+    children.get(parent).push(key);
+  }
+  const result = [];
+  const stack = (children.get(null) || []).slice().reverse().map((key) => [key, 0]);
+  while (stack.length) {
+    const [key, depth] = stack.pop();
+    result.push({ ...entries.get(key), depth });
+    const nested = children.get(key) || [];
+    for (let i = nested.length - 1; i >= 0; i--) stack.push([nested[i], depth + 1]);
+  }
+  return result;
+}
+
+function moveOutlineEntry(records, key, target, mode) {
+  const parents = new Map(records.map((r) => [r.key, r.parent]));
+  if (!parents.has(key) || !parents.has(target) ||
+      !['before', 'inside', 'after'].includes(mode) || belongsUnder(parents, target, key)) return null;
+  const parent = mode === 'inside' ? target : parents.get(target);
+  const next = records.filter((r) => r.key !== key);
+  let index = next.findIndex((r) => r.key === target);
+  if (mode === 'after') index++;
+  if (mode === 'inside') index = next.length;
+  next.splice(index, 0, { key, parent });
+  return next;
+}
+
 /** The node the viewport is looking at: a card under the centre, else the nearest one. */
 function nodeAt(nodes, x, y, listed) {
   let best = null;
@@ -241,6 +315,10 @@ class CanvasTocController {
     this.signature = null;
     this.activeIdx = -1;
     this.open = false;
+    this.editPath = null;
+    this.draft = null;
+    this.selected = null;
+    this.dragKey = null;
     this.closeTimer = null;
     this.jumpTimers = [];
     this.glide = null;
@@ -261,7 +339,107 @@ class CanvasTocController {
     this.root = createDiv({ cls: 'ctoc is-empty' });
     this.rail = this.root.createDiv({ cls: 'ctoc-rail' });
     this.panel = this.root.createDiv({ cls: 'ctoc-panel' });
+    this.toolbar = this.panel.createDiv({ cls: 'ctoc-toolbar' });
+    this.header = this.toolbar.createDiv({ cls: 'ctoc-header' });
+    this.header.createSpan({ text: 'Contents' });
+    this.pencil = this.header.createEl('button', { cls: 'ctoc-edit-icon' });
+    this.pencil.setAttribute('type', 'button');
+    this.pencil.setAttribute('aria-label', 'Edit outline');
+    this.pencil.title = 'Edit outline';
+    setIcon(this.pencil, 'pencil');
+    this.pencil.addEventListener('click', () => this.startEditing());
+
+    this.editor = this.toolbar.createDiv({ cls: 'ctoc-editor' });
+    const actions = this.editor.createDiv({ cls: 'ctoc-actions' });
+    this.editButton(actions, 'Done', () => this.finishEditing(true));
+    this.editButton(actions, 'Cancel', () => this.finishEditing(false));
+    this.editButton(actions, 'Reset to automatic', () => {
+      this.draft = null;
+      this.update();
+    });
+    this.editor.createDiv({ cls: 'ctoc-instructions', text: 'Drop on a row to nest it. Drop at its top or bottom edge to reorder.' });
+    const move = this.editor.createDiv({ cls: 'ctoc-actions ctoc-move-actions' });
+    this.moveButtons = [
+      ['↑', 'Move up', 'up'], ['↓', 'Move down', 'down'],
+      ['→', 'Nest under previous entry', 'nest'], ['←', 'Move out one level', 'out'],
+    ].map(([label, name, direction]) =>
+      this.editButton(move, label, () => this.moveSelected(direction), name));
+
     this.list = this.panel.createDiv({ cls: 'ctoc-list' });
+    this.list.addEventListener('dragstart', (e) => {
+      const row = this.eventRow(e);
+      const item = row && this.items[Number(row.dataset.idx)];
+      if (!this.editPath || !item || !e.dataTransfer) return;
+      e.stopPropagation();
+      this.dragKey = this.selected = item.key;
+      this.paintSelection();
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', item.text);
+    });
+    this.list.addEventListener('dragover', (e) => {
+      if (!this.dragKey) return;
+      const row = this.eventRow(e);
+      const drop = this.dropTarget(e, row);
+      this.clearDropCue();
+      if (!drop || !this.previewMove(this.dragKey, drop.key, drop.mode)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.dataTransfer.dropEffect = 'move';
+      row.dataset.ctocDrop = drop.mode;
+    });
+    this.list.addEventListener('drop', (e) => {
+      if (!this.dragKey) return;
+      const drop = this.dropTarget(e, this.eventRow(e));
+      const key = this.dragKey;
+      e.preventDefault();
+      e.stopPropagation();
+      this.endDrag();
+      if (drop) this.applyMove(key, drop.key, drop.mode);
+    });
+    this.list.addEventListener('dragend', () => this.endDrag());
+    this.list.addEventListener('pointerdown', (e) => {
+      const grip = e.target.closest?.('.ctoc-grip');
+      const row = grip && this.eventRow(e);
+      const item = row && this.items[Number(row.dataset.idx)];
+      if (!this.editPath || !item || e.pointerType === 'mouse' || !e.isPrimary) return;
+      e.preventDefault();
+      grip.setPointerCapture(e.pointerId);
+      this.touchPointer = e.pointerId;
+      this.dragKey = this.selected = item.key;
+      this.paintSelection();
+    });
+    const touchRow = (e) => {
+      const row = this.doc.elementFromPoint(e.clientX, e.clientY)?.closest('.ctoc-item');
+      return row && this.list.contains(row) ? row : null;
+    };
+    this.list.addEventListener('pointermove', (e) => {
+      if (!this.dragKey || e.pointerId !== this.touchPointer) return;
+      e.preventDefault();
+      const bounds = this.panel.getBoundingClientRect();
+      const top = this.toolbar.getBoundingClientRect().bottom;
+      if (e.clientY > bounds.bottom - 24) this.panel.scrollTop += 12;
+      else if (e.clientY < top + 24) this.panel.scrollTop -= 12;
+      const row = touchRow(e);
+      const drop = this.dropTarget(e, row);
+      this.clearDropCue();
+      if (drop && this.previewMove(this.dragKey, drop.key, drop.mode)) row.dataset.ctocDrop = drop.mode;
+    });
+    this.list.addEventListener('pointerup', (e) => {
+      if (!this.dragKey || e.pointerId !== this.touchPointer) return;
+      e.preventDefault();
+      const key = this.dragKey;
+      const drop = this.dropTarget(e, touchRow(e));
+      this.endDrag();
+      if (drop) this.applyMove(key, drop.key, drop.mode);
+    });
+    for (const type of ['pointercancel', 'lostpointercapture']) {
+      this.list.addEventListener(type, (e) => {
+        if (e.pointerId === this.touchPointer) this.endDrag();
+      });
+    }
+    this.list.addEventListener('dragleave', (e) => {
+      if (!e.relatedTarget || !this.list.contains(e.relatedTarget)) this.clearDropCue();
+    });
 
     const enter = () => {
       clearTimeout(this.closeTimer);
@@ -288,15 +466,136 @@ class CanvasTocController {
         return;
       }
       const tick = e.target.closest('.ctoc-tick');
-      if (tick) this.jump(Number(tick.dataset.idx));
+      if (tick && !this.editPath) this.jump(Number(tick.dataset.idx));
     });
 
     this.panel.addEventListener('click', (e) => {
       e.stopPropagation();
       const item = e.target.closest('.ctoc-item');
       if (!item) return;
+      if (this.editPath) {
+        this.selected = this.items[Number(item.dataset.idx)]?.key ?? null;
+        this.paintSelection();
+        return;
+      }
       this.jump(Number(item.dataset.idx));
       if (Platform.isMobile) this.setOpen(false);
+    });
+  }
+
+  editButton(parent, text, callback, label = text) {
+    const button = parent.createEl('button', { text });
+    button.type = 'button';
+    button.title = label;
+    button.setAttribute('aria-label', label);
+    button.addEventListener('click', (e) => {
+      e.stopPropagation();
+      callback();
+    });
+    return button;
+  }
+
+  canvasPath() {
+    return this.view.file?.path || this.view.getState?.()?.file || null;
+  }
+
+  startEditing() {
+    const path = this.canvasPath();
+    if (!path || this.editPath) return;
+    clearTimeout(this.closeTimer);
+    this.editPath = path;
+    this.draft = this.plugin.getOutline(path) ?? null;
+    this.selected = null;
+    this.setOpen(true);
+    this.render();
+    this.editor.querySelector('button')?.focus();
+  }
+
+  async finishEditing(save) {
+    const path = this.editPath;
+    if (!path || this.saving || path !== this.canvasPath()) return;
+    this.saving = true;
+    try {
+      if (save) await this.plugin.setOutline(path, this.draft);
+      this.editPath = this.draft = this.selected = null;
+      this.endDrag();
+      this.signature = null;
+      this.update();
+      this.pencil.focus();
+    } catch (error) {
+      console.error('Could not save Canvas TOC order', error);
+      new Notice('Could not save the Canvas TOC order. Try Done again.');
+    } finally {
+      this.saving = false;
+    }
+  }
+
+  eventRow(e) {
+    return e.target.closest?.('.ctoc-item') || null;
+  }
+
+  dropTarget(e, row) {
+    if (!row) return null;
+    const key = this.items[Number(row.dataset.idx)]?.key;
+    if (!key) return null;
+    const rect = row.getBoundingClientRect();
+    const y = (e.clientY - rect.top) / rect.height;
+    return { key, mode: y < 0.27 ? 'before' : y > 0.73 ? 'after' : 'inside' };
+  }
+
+  clearDropCue() {
+    this.list.querySelector('[data-ctoc-drop]')?.removeAttribute('data-ctoc-drop');
+  }
+
+  endDrag() {
+    this.dragKey = null;
+    this.touchPointer = null;
+    this.clearDropCue();
+  }
+
+  previewMove(key, target, mode) {
+    if (this.saving) return null;
+    return moveOutlineEntry(outlineRecords(this.items), key, target, mode);
+  }
+
+  applyMove(key, target, mode) {
+    const next = this.previewMove(key, target, mode);
+    if (!next) return;
+    const visible = new Set(next.map((r) => r.key));
+    const hidden = (this.draft || []).filter((r) => r && !visible.has(r.key));
+    this.draft = [...next, ...hidden];
+    this.selected = key;
+    this.update();
+    this.paintSelection();
+  }
+
+  moveTargets() {
+    const records = outlineRecords(this.items);
+    const record = records.find((r) => r.key === this.selected);
+    if (!record) return {};
+    const siblings = records.filter((r) => r.parent === record.parent);
+    const at = siblings.indexOf(record);
+    return { previous: siblings[at - 1]?.key, next: siblings[at + 1]?.key, parent: record.parent };
+  }
+
+  moveSelected(direction) {
+    const { previous, next, parent } = this.moveTargets();
+    const [target, mode] = ({
+      up: [previous, 'before'], down: [next, 'after'],
+      nest: [previous, 'inside'], out: [parent, 'after'],
+    })[direction];
+    if (target) this.applyMove(this.selected, target, mode);
+  }
+
+  paintSelection() {
+    for (const row of this.list.children) {
+      const selected = this.editPath && this.selected === this.items[Number(row.dataset.idx)]?.key;
+      row.classList.toggle('is-selected', Boolean(selected));
+      if (this.editPath) row.setAttribute('aria-pressed', String(Boolean(selected)));
+    }
+    const { previous, next, parent } = this.moveTargets();
+    [previous, next, previous, parent].forEach((target, i) => {
+      this.moveButtons[i].disabled = !target;
     });
   }
 
@@ -326,6 +625,7 @@ class CanvasTocController {
   }
 
   setOpen(value) {
+    if (!value && this.editPath) return;
     this.open = value;
     this.root.classList.toggle('is-open', value);
     if (value) this.keepActiveVisible();
@@ -333,11 +633,16 @@ class CanvasTocController {
 
   update() {
     const canvas = this.view.canvas;
-    if (!canvas || typeof canvas.getData !== 'function') return;
+    if (!canvas || typeof canvas.getData !== 'function' || this.dragKey) return;
+    const path = this.canvasPath();
+    if (this.editPath && this.editPath !== path) {
+      this.editPath = this.draft = this.selected = null;
+    }
     const data = canvas.getData();
     this.nodes = (data && data.nodes) || [];
-    const items = buildOutline(data, this.plugin.settings, (path, subpath) => this.plugin.readFile(path, subpath));
-    const sig = JSON.stringify(items) + '|' + this.plugin.settings.minItems;
+    const automatic = buildOutline(data, this.plugin.settings, (path, subpath) => this.plugin.readFile(path, subpath));
+    const items = applyOutlineOrder(automatic, this.editPath ? this.draft : this.plugin.getOutline(path));
+    const sig = JSON.stringify(items) + '|' + this.plugin.settings.minItems + '|' + path;
     if (sig !== this.signature) {
       const activeKey = this.items[this.activeIdx] && this.items[this.activeIdx].key;
       this.signature = sig;
@@ -352,6 +657,9 @@ class CanvasTocController {
     const n = this.items.length;
     const visible = n > 0 && n >= this.plugin.settings.minItems;
     this.root.classList.toggle('is-empty', !visible);
+    this.root.classList.toggle('is-editing', Boolean(this.editPath));
+    this.editor.hidden = !this.editPath;
+    this.pencil.hidden = Boolean(this.editPath) || !this.canvasPath();
     this.rail.empty();
     this.list.empty();
     if (!visible) return;
@@ -364,13 +672,24 @@ class CanvasTocController {
       const tick = this.rail.createDiv({ cls: `ctoc-tick ctoc-d-${Math.min(item.depth, 3)}` });
       tick.dataset.idx = String(i);
 
-      const row = this.list.createDiv({ cls: `ctoc-item is-${item.kind}`, text: item.text });
+      const row = this.list.createDiv({ cls: `ctoc-item is-${item.kind}` });
+      if (this.editPath) row.createSpan({ cls: 'ctoc-grip', text: '⠿' }).setAttribute('aria-hidden', 'true');
+      row.createSpan({ text: item.text });
       row.dataset.idx = String(i);
       row.style.setProperty('--ctoc-depth', String(Math.min(item.depth, 6)));
       row.setAttribute('role', 'button');
       row.setAttribute('title', item.text);
+      row.tabIndex = 0;
+      row.draggable = Boolean(this.editPath);
+      row.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter' && e.key !== ' ') return;
+        e.preventDefault();
+        e.stopPropagation();
+        row.click();
+      });
     });
     this.paintActive();
+    this.paintSelection();
   }
 
   /** Called on a timer while the canvas is on screen. */
@@ -416,12 +735,14 @@ class CanvasTocController {
   }
 
   keepActiveVisible() {
+    if (this.editPath) return;
     for (const [box, container] of [[this.rail, this.rail], [this.panel, this.list]]) {
       const el = container.children[this.activeIdx];
       if (!el) continue;
       const boxRect = box.getBoundingClientRect();
       const rect = el.getBoundingClientRect();
-      if (rect.top < boxRect.top + 8) box.scrollTop -= boxRect.top + 8 - rect.top;
+      const top = box === this.panel ? this.toolbar.getBoundingClientRect().bottom : boxRect.top + 8;
+      if (rect.top < top) box.scrollTop -= top - rect.top;
       else if (rect.bottom > boxRect.bottom - 8) box.scrollTop += rect.bottom - boxRect.bottom + 8;
     }
   }
@@ -434,6 +755,7 @@ class CanvasTocController {
   }
 
   jump(idx) {
+    if (this.editPath) return;
     const item = this.items[idx];
     const canvas = this.view.canvas;
     if (!item || !canvas) return;
@@ -685,10 +1007,35 @@ class CanvasTocPlugin extends Plugin {
 
   async loadSettings() {
     this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+    const stored = this.settings.customOutlines;
+    this.settings.customOutlines = Object.assign(Object.create(null),
+      stored && typeof stored === 'object' && !Array.isArray(stored) ? stored : {});
+    this.saveQueue = Promise.resolve();
+  }
+
+  getOutline(path) {
+    if (!path) return null;
+    const outline = this.settings.customOutlines[path];
+    return Array.isArray(outline) ? outline : null;
+  }
+
+  async setOutline(path, outline) {
+    const work = async () => {
+      const outlines = Object.assign(Object.create(null), this.settings.customOutlines);
+      if (outline) outlines[path] = outline;
+      else delete outlines[path];
+      await this.saveData({ ...this.settings, customOutlines: outlines });
+      this.settings.customOutlines = outlines;
+    };
+    const result = this.saveQueue.then(work);
+    this.saveQueue = result.catch(() => {});
+    return result;
   }
 
   async saveSettings() {
-    await this.saveData(this.settings);
+    const result = this.saveQueue.then(() => this.saveData(this.settings));
+    this.saveQueue = result.catch(() => {});
+    return result;
   }
 }
 

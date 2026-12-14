@@ -9,3 +9,11 @@ An Obsidian plugin that lists groups, cards, and headings in a Canvas outline. S
 ## Reuse and attribution
 
 This plugin was created by [Tanish Vijay](https://tanish.digital/). For reuse you have permission for, credit Tanish Vijay and keep existing copyright notices. This note does not grant permission to reuse the code.
+
+## Customize the order on a Canvas
+
+1. Open the Canvas TOC and click the pencil beside **Contents**.
+2. Drag an entry to the top or bottom edge of another entry to reorder it, or drop it in the middle to nest it underneath. Its children move with it. On touch, drag from the dotted handle. You can also select an entry and use the arrow buttons.
+3. Click **Done** to save the layout for that Canvas, or **Cancel** to discard changes. **Reset to automatic** previews the original spatial order; click **Done** to save the reset.
+
+This changes only the outline. It does not move Canvas cards, edit text, or require Markdown headings. Layouts are saved in the plugin's data for this vault.

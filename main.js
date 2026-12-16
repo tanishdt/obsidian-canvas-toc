@@ -375,12 +375,11 @@ class CanvasTocController {
     const actions = this.editor.createDiv({ cls: 'ctoc-actions' });
     this.editButton(actions, 'Done', () => this.finishEditing(true));
     this.editButton(actions, 'Cancel', () => this.finishEditing(false));
-    this.visibilityButton = this.editButton(actions, 'Hide from TOC', () => this.toggleVisibility());
     this.editButton(actions, 'Reset to automatic', () => {
       this.draft = null;
       this.update();
     });
-    this.editor.createDiv({ cls: 'ctoc-instructions', text: 'Drop on a row to nest it. Drop at its top or bottom edge to reorder.' });
+    this.editor.createDiv({ cls: 'ctoc-instructions', text: 'Use the eye to jump to a card. Use eye-off to hide an entry. Drag to reorder or nest.' });
     const move = this.editor.createDiv({ cls: 'ctoc-actions ctoc-move-actions' });
     this.moveButtons = [
       ['↑', 'Move up', 'up'], ['↓', 'Move down', 'down'],
@@ -392,7 +391,7 @@ class CanvasTocController {
     this.list.addEventListener('dragstart', (e) => {
       const row = this.eventRow(e);
       const item = row && this.items[Number(row.dataset.idx)];
-      if (!this.editPath || !item || !e.dataTransfer) return;
+      if (!this.editPath || !item || !e.dataTransfer || e.target.closest?.('.ctoc-row-actions')) { e.preventDefault(); return; }
       e.stopPropagation();
       this.dragKey = this.selected = item.key;
       this.paintSelection();
@@ -591,6 +590,18 @@ class CanvasTocController {
     this.selected = key;
     this.update();
     this.paintSelection();
+    this.keepSelectedVisible();
+  }
+
+  keepSelectedVisible() {
+    const row = [...this.list.children].find(el => el.dataset.key === this.selected);
+    if (!row) return;
+    const rect = row.getBoundingClientRect();
+    const top = this.toolbar.getBoundingClientRect().bottom;
+    const bottom = this.panel.getBoundingClientRect().bottom - 8;
+    if (bottom < top || (rect.top < top && rect.bottom > bottom)) return;
+    if (rect.top < top) this.panel.scrollTop -= top - rect.top;
+    else if (rect.bottom > bottom) this.panel.scrollTop += rect.bottom - bottom;
   }
 
   moveTargets() {
@@ -611,9 +622,9 @@ class CanvasTocController {
     if (target) this.applyMove(this.selected, target, mode);
   }
 
-  toggleVisibility() {
+  toggleVisibility(key) {
     if (!this.editPath || !this.draftHidden || this.saving) return;
-    const item = this.items.find((entry) => entry.key === this.selected);
+    const item = this.items.find((entry) => entry.key === key);
     if (!item || (item.inherited && !this.draftHidden.has(item.key))) return;
     if (this.draftHidden.has(item.key)) this.draftHidden.delete(item.key);
     else this.draftHidden.add(item.key);
@@ -624,15 +635,8 @@ class CanvasTocController {
     for (const row of this.list.children) {
       const selected = this.editPath && this.selected === this.items[Number(row.dataset.idx)]?.key;
       row.classList.toggle('is-selected', Boolean(selected));
-      if (this.editPath) row.setAttribute('aria-pressed', String(Boolean(selected)));
+      row.querySelector('.ctoc-row-select')?.setAttribute('aria-pressed', String(Boolean(selected)));
     }
-    const item = this.items.find((entry) => entry.key === this.selected);
-    const explicit = item && this.draftHidden?.has(item.key);
-    const label = explicit ? 'Show in TOC' : 'Hide from TOC';
-    this.visibilityButton.textContent = label;
-    this.visibilityButton.setAttribute('aria-label', label);
-    this.visibilityButton.title = item?.inherited && !explicit ? 'Show this entry’s card first.' : label;
-    this.visibilityButton.disabled = !item || Boolean(item.inherited && !explicit);
     const { previous, next, parent } = this.moveTargets();
     [previous, next, previous, parent].forEach((target, i) => {
       this.moveButtons[i].disabled = !target;
@@ -699,6 +703,11 @@ class CanvasTocController {
   }
 
   render() {
+    const scrollTop = this.panel.scrollTop;
+    const focused = this.doc.activeElement;
+    const focusRow = this.editPath && this.list.contains(focused) ? focused.closest('.ctoc-item') : null;
+    const focusKey = focusRow?.dataset.key;
+    const focusAction = focused?.dataset?.ctocAction;
     const n = this.items.length;
     const visible = Boolean(this.editPath) || this.hiddenCount > 0 || (n > 0 && n >= this.plugin.settings.minItems);
     this.root.classList.toggle('is-empty', !visible);
@@ -728,27 +737,59 @@ class CanvasTocController {
       tick.dataset.idx = String(i);
 
       const row = this.list.createDiv({ cls: `ctoc-item is-${item.kind}` });
-      if (this.editPath) row.createSpan({ cls: 'ctoc-grip', text: '⠿' }).setAttribute('aria-hidden', 'true');
-      row.createSpan({ text: item.text });
-      if (item.suppressed) {
-        row.classList.add('ctoc-item-suppressed');
-        row.createSpan({ cls: 'ctoc-hidden-badge', text: item.inherited ? 'Card hidden' : 'Hidden' });
-      }
       row.dataset.idx = String(i);
+      row.dataset.key = item.key;
       row.style.setProperty('--ctoc-depth', String(Math.min(item.depth, 6)));
-      row.setAttribute('role', 'button');
-      row.setAttribute('title', item.text);
-      row.tabIndex = 0;
       row.draggable = Boolean(this.editPath);
-      row.addEventListener('keydown', (e) => {
-        if (e.key !== 'Enter' && e.key !== ' ') return;
-        e.preventDefault();
-        e.stopPropagation();
-        row.click();
-      });
+      if (this.editPath) {
+        row.classList.add('ctoc-edit-row');
+        row.createSpan({ cls: 'ctoc-grip', text: '⠿' }).setAttribute('aria-hidden', 'true');
+        const label = row.createEl('button', { cls: 'ctoc-row-select', text: item.text });
+        label.type = 'button';
+        label.title = item.text;
+        label.dataset.ctocAction = 'select';
+        if (item.suppressed) {
+          row.classList.add('ctoc-item-suppressed');
+          label.createSpan({ cls: 'ctoc-hidden-badge', text: item.inherited ? 'Card hidden' : 'Hidden' });
+        }
+        const controls = row.createDiv({ cls: 'ctoc-row-actions' });
+        this.rowAction(controls, 'eye', 'Go to ' + item.text, 'jump', () => this.jump(i, true));
+        const explicit = this.draftHidden.has(item.key);
+        const inheritedOnly = item.inherited && !explicit;
+        const visibility = this.rowAction(controls, explicit ? 'undo-2' : 'eye-off',
+          inheritedOnly ? 'Show the card to restore ' + item.text : (explicit ? 'Show in TOC: ' : 'Hide from TOC: ') + item.text,
+          'toggle', () => this.toggleVisibility(item.key));
+        visibility.disabled = Boolean(inheritedOnly);
+      } else {
+        row.createSpan({ text: item.text });
+        row.setAttribute('role', 'button');
+        row.setAttribute('title', item.text);
+        row.tabIndex = 0;
+        row.addEventListener('keydown', (e) => {
+          if (e.key !== 'Enter' && e.key !== ' ') return;
+          e.preventDefault();
+          e.stopPropagation();
+          row.click();
+        });
+      }
     });
     this.paintActive();
     this.paintSelection();
+    this.panel.scrollTop = scrollTop;
+    if (focusKey && focusAction) {
+      const row = [...this.list.children].find(el => el.dataset.key === focusKey);
+      const button = [...(row?.querySelectorAll('button') || [])].find(el => el.dataset.ctocAction === focusAction);
+      button?.focus({ preventScroll: true });
+    }
+  }
+
+  rowAction(parent, icon, label, action, callback) {
+    const button = this.editButton(parent, '', callback, label);
+    button.classList.add('ctoc-row-action');
+    button.dataset.ctocAction = action;
+    button.addEventListener('dragstart', (event) => { event.preventDefault(); event.stopPropagation(); });
+    setIcon(button, icon);
+    return button;
   }
 
   /** Called on a timer while the canvas is on screen. */
@@ -813,8 +854,8 @@ class CanvasTocController {
     this.jump((from + delta + n) % n);
   }
 
-  jump(idx) {
-    if (this.editPath) return;
+  jump(idx, fromEditor = false) {
+    if (this.editPath && !fromEditor) return;
     const item = this.items[idx];
     const canvas = this.view.canvas;
     if (!item || !canvas) return;

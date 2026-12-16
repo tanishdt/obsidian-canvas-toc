@@ -4,11 +4,11 @@ An Obsidian plugin that lists groups, cards, and headings in a Canvas outline. S
 
 ## Latest release
 
-[1.2.0](https://github.com/tanishdt/obsidian-canvas-toc/releases/tag/1.2.0)
+[1.3.0](https://github.com/tanishdt/obsidian-canvas-toc/releases/tag/1.3.0)
 
 Click the **pencil** beside **Contents** to arrange or nest entries. The custom outline is saved per Canvas and never moves the cards themselves. [See the drag-and-drop controls](#customize-the-order-on-a-canvas).
 
-In edit mode, select an entry and choose **Hide from TOC**, then **Done**. A hidden card and its own headings disappear from the TOC, not the Canvas. Select a dimmed entry in edit mode and choose **Show in TOC** to restore it.
+In edit mode, use a row’s eye icon to jump to the card without closing the editor. Use the eye-off icon to hide the entry, or the restore icon on a hidden row to show it again; click **Done** to save. Reordering with the arrow buttons keeps the selected entry in view.
 
 ## Install with BRAT
 

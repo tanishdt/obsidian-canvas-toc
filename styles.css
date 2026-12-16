@@ -215,3 +215,32 @@
 .ctoc-hidden-badge { margin-inline-start: .45rem; color: var(--text-faint); font-size: var(--font-ui-smaller); }
 .ctoc-hidden-hint { padding: .4rem .55rem; color: var(--text-muted); font-size: var(--font-ui-small); }
 .ctoc-hidden-reopen { padding: 2px; background: transparent; box-shadow: none; color: var(--text-muted); }
+
+.ctoc.is-editing .ctoc-panel { overflow-anchor: none; }
+.ctoc-edit-row { display: flex; align-items: center; gap: 3px; }
+.ctoc-edit-row .ctoc-grip { flex: 0 0 15px; }
+.ctoc button.ctoc-row-select {
+  display: block;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: auto;
+  padding: 2px 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  text-align: start;
+  color: inherit;
+  background: transparent;
+  box-shadow: none;
+}
+.ctoc-row-actions { display: flex; gap: 2px; flex: 0 0 auto; }
+.ctoc button.ctoc-row-action {
+  width: 26px;
+  min-width: 26px;
+  height: 26px;
+  padding: 4px;
+  color: var(--text-muted);
+  background: transparent;
+  box-shadow: none;
+}
+.ctoc button.ctoc-row-action:hover:not(:disabled) { color: var(--text-normal); background: var(--background-modifier-hover); }
+.ctoc button.ctoc-row-action svg { width: 15px; height: 15px; }

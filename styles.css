@@ -210,3 +210,8 @@
 .ctoc.is-editing .ctoc-item[data-ctoc-drop="before"] { box-shadow: inset 0 2px var(--interactive-accent); }
 .ctoc.is-editing .ctoc-item[data-ctoc-drop="after"] { box-shadow: inset 0 -2px var(--interactive-accent); }
 .ctoc.is-editing .ctoc-item[data-ctoc-drop="inside"] { box-shadow: inset 0 0 0 2px var(--interactive-accent); }
+
+.ctoc-item.ctoc-item-suppressed { color: var(--text-muted); }
+.ctoc-hidden-badge { margin-inline-start: .45rem; color: var(--text-faint); font-size: var(--font-ui-smaller); }
+.ctoc-hidden-hint { padding: .4rem .55rem; color: var(--text-muted); font-size: var(--font-ui-small); }
+.ctoc-hidden-reopen { padding: 2px; background: transparent; box-shadow: none; color: var(--text-muted); }

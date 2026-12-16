@@ -274,6 +274,26 @@ function applyOutlineOrder(items, saved) {
   return result;
 }
 
+// Visibility is separate from custom ordering, and never writes Canvas data.
+function visibleOutline(items, hidden, editing = false) {
+  if (!hidden.size) return items;
+  const visible = [];
+  const ancestors = [];
+  for (const item of items) {
+    const inherited = item.kind === 'heading' && hidden.has(item.nodeId);
+    const suppressed = inherited || hidden.has(item.key);
+    if (editing) {
+      visible.push(suppressed ? { ...item, suppressed, inherited } : item);
+      continue;
+    }
+    ancestors.length = item.depth;
+    const depth = item.depth ? ancestors[item.depth - 1] : 0;
+    if (!suppressed) visible.push(depth === item.depth ? item : { ...item, depth });
+    ancestors.push(depth + (suppressed ? 0 : 1));
+  }
+  return visible;
+}
+
 function moveOutlineEntry(records, key, target, mode) {
   const parents = new Map(records.map((r) => [r.key, r.parent]));
   if (!parents.has(key) || !parents.has(target) ||
@@ -317,6 +337,8 @@ class CanvasTocController {
     this.open = false;
     this.editPath = null;
     this.draft = null;
+    this.draftHidden = null;
+    this.hiddenCount = 0;
     this.selected = null;
     this.dragKey = null;
     this.closeTimer = null;
@@ -353,6 +375,7 @@ class CanvasTocController {
     const actions = this.editor.createDiv({ cls: 'ctoc-actions' });
     this.editButton(actions, 'Done', () => this.finishEditing(true));
     this.editButton(actions, 'Cancel', () => this.finishEditing(false));
+    this.visibilityButton = this.editButton(actions, 'Hide from TOC', () => this.toggleVisibility());
     this.editButton(actions, 'Reset to automatic', () => {
       this.draft = null;
       this.update();
@@ -505,9 +528,10 @@ class CanvasTocController {
     clearTimeout(this.closeTimer);
     this.editPath = path;
     this.draft = this.plugin.getOutline(path) ?? null;
+    this.draftHidden = new Set(this.plugin.getHiddenEntries(path));
     this.selected = null;
     this.setOpen(true);
-    this.render();
+    this.update();
     this.editor.querySelector('button')?.focus();
   }
 
@@ -516,15 +540,15 @@ class CanvasTocController {
     if (!path || this.saving || path !== this.canvasPath()) return;
     this.saving = true;
     try {
-      if (save) await this.plugin.setOutline(path, this.draft);
-      this.editPath = this.draft = this.selected = null;
+      if (save) await this.plugin.setOutline(path, this.draft, this.draftHidden);
+      this.editPath = this.draft = this.draftHidden = this.selected = null;
       this.endDrag();
       this.signature = null;
       this.update();
       this.pencil.focus();
     } catch (error) {
       console.error('Could not save Canvas TOC order', error);
-      new Notice('Could not save the Canvas TOC order. Try Done again.');
+      new Notice('Could not save the Canvas TOC changes. Try Done again.');
     } finally {
       this.saving = false;
     }
@@ -587,12 +611,28 @@ class CanvasTocController {
     if (target) this.applyMove(this.selected, target, mode);
   }
 
+  toggleVisibility() {
+    if (!this.editPath || !this.draftHidden || this.saving) return;
+    const item = this.items.find((entry) => entry.key === this.selected);
+    if (!item || (item.inherited && !this.draftHidden.has(item.key))) return;
+    if (this.draftHidden.has(item.key)) this.draftHidden.delete(item.key);
+    else this.draftHidden.add(item.key);
+    this.update();
+  }
+
   paintSelection() {
     for (const row of this.list.children) {
       const selected = this.editPath && this.selected === this.items[Number(row.dataset.idx)]?.key;
       row.classList.toggle('is-selected', Boolean(selected));
       if (this.editPath) row.setAttribute('aria-pressed', String(Boolean(selected)));
     }
+    const item = this.items.find((entry) => entry.key === this.selected);
+    const explicit = item && this.draftHidden?.has(item.key);
+    const label = explicit ? 'Show in TOC' : 'Hide from TOC';
+    this.visibilityButton.textContent = label;
+    this.visibilityButton.setAttribute('aria-label', label);
+    this.visibilityButton.title = item?.inherited && !explicit ? 'Show this entry’s card first.' : label;
+    this.visibilityButton.disabled = !item || Boolean(item.inherited && !explicit);
     const { previous, next, parent } = this.moveTargets();
     [previous, next, previous, parent].forEach((target, i) => {
       this.moveButtons[i].disabled = !target;
@@ -636,13 +676,18 @@ class CanvasTocController {
     if (!canvas || typeof canvas.getData !== 'function' || this.dragKey) return;
     const path = this.canvasPath();
     if (this.editPath && this.editPath !== path) {
-      this.editPath = this.draft = this.selected = null;
+      this.editPath = this.draft = this.draftHidden = this.selected = null;
     }
     const data = canvas.getData();
     this.nodes = (data && data.nodes) || [];
     const automatic = buildOutline(data, this.plugin.settings, (path, subpath) => this.plugin.readFile(path, subpath));
-    const items = applyOutlineOrder(automatic, this.editPath ? this.draft : this.plugin.getOutline(path));
-    const sig = JSON.stringify(items) + '|' + this.plugin.settings.minItems + '|' + path;
+    const ordered = applyOutlineOrder(automatic, this.editPath ? this.draft : this.plugin.getOutline(path));
+    const hidden = this.editPath ? this.draftHidden : new Set(this.plugin.getHiddenEntries(path));
+    const shown = visibleOutline(ordered, hidden);
+    this.hiddenCount = ordered.length - shown.length;
+    const items = this.editPath ? visibleOutline(ordered, hidden, true) : shown;
+    const sig = JSON.stringify(items) + '|' + this.plugin.settings.minItems + '|' + path
+      + '|' + this.hiddenCount + '|' + Boolean(this.editPath) + '|' + JSON.stringify([...hidden]);
     if (sig !== this.signature) {
       const activeKey = this.items[this.activeIdx] && this.items[this.activeIdx].key;
       this.signature = sig;
@@ -655,7 +700,7 @@ class CanvasTocController {
 
   render() {
     const n = this.items.length;
-    const visible = n > 0 && n >= this.plugin.settings.minItems;
+    const visible = Boolean(this.editPath) || this.hiddenCount > 0 || (n > 0 && n >= this.plugin.settings.minItems);
     this.root.classList.toggle('is-empty', !visible);
     this.root.classList.toggle('is-editing', Boolean(this.editPath));
     this.editor.hidden = !this.editPath;
@@ -663,6 +708,16 @@ class CanvasTocController {
     this.rail.empty();
     this.list.empty();
     if (!visible) return;
+    if (!n && this.hiddenCount > 0) {
+      const reopen = this.rail.createEl('button', { cls: 'ctoc-hidden-reopen' });
+      reopen.type = 'button';
+      reopen.setAttribute('aria-label', 'Open TOC with hidden entries');
+      reopen.title = 'Open TOC with hidden entries';
+      setIcon(reopen, 'list');
+      reopen.addEventListener('click', (event) => { event.stopPropagation(); this.setOpen(true); });
+      this.list.createDiv({ cls: 'ctoc-hidden-hint', text: 'All entries are hidden. Click the pencil to show them again.' });
+      return;
+    }
 
     const hostH = this.view.contentEl.clientHeight || 600;
     const tickH = Math.max(4, Math.min(12, Math.floor((hostH * 0.6) / n)));
@@ -675,6 +730,10 @@ class CanvasTocController {
       const row = this.list.createDiv({ cls: `ctoc-item is-${item.kind}` });
       if (this.editPath) row.createSpan({ cls: 'ctoc-grip', text: '⠿' }).setAttribute('aria-hidden', 'true');
       row.createSpan({ text: item.text });
+      if (item.suppressed) {
+        row.classList.add('ctoc-item-suppressed');
+        row.createSpan({ cls: 'ctoc-hidden-badge', text: item.inherited ? 'Card hidden' : 'Hidden' });
+      }
       row.dataset.idx = String(i);
       row.style.setProperty('--ctoc-depth', String(Math.min(item.depth, 6)));
       row.setAttribute('role', 'button');
@@ -1010,6 +1069,9 @@ class CanvasTocPlugin extends Plugin {
     const stored = this.settings.customOutlines;
     this.settings.customOutlines = Object.assign(Object.create(null),
       stored && typeof stored === 'object' && !Array.isArray(stored) ? stored : {});
+    const hidden = this.settings.hiddenEntries;
+    this.settings.hiddenEntries = Object.assign(Object.create(null),
+      hidden && typeof hidden === 'object' && !Array.isArray(hidden) ? hidden : {});
     this.saveQueue = Promise.resolve();
   }
 
@@ -1019,13 +1081,22 @@ class CanvasTocPlugin extends Plugin {
     return Array.isArray(outline) ? outline : null;
   }
 
-  async setOutline(path, outline) {
+  getHiddenEntries(path) {
+    const hidden = path && this.settings.hiddenEntries?.[path];
+    return Array.isArray(hidden) ? hidden.filter((key) => typeof key === 'string') : [];
+  }
+
+  async setOutline(path, outline, hidden) {
     const work = async () => {
       const outlines = Object.assign(Object.create(null), this.settings.customOutlines);
       if (outline) outlines[path] = outline;
       else delete outlines[path];
-      await this.saveData({ ...this.settings, customOutlines: outlines });
+      const visibility = Object.assign(Object.create(null), this.settings.hiddenEntries);
+      if (hidden?.size) visibility[path] = [...hidden];
+      else if (hidden) delete visibility[path];
+      await this.saveData({ ...this.settings, customOutlines: outlines, hiddenEntries: visibility });
       this.settings.customOutlines = outlines;
+      this.settings.hiddenEntries = visibility;
     };
     const result = this.saveQueue.then(work);
     this.saveQueue = result.catch(() => {});

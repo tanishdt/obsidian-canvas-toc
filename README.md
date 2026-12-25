@@ -4,7 +4,9 @@ An Obsidian plugin that lists groups, cards, and headings in a Canvas outline. S
 
 ## Latest release
 
-[1.3.0](https://github.com/tanishdt/obsidian-canvas-toc/releases/tag/1.3.0)
+[1.4.0](https://github.com/tanishdt/obsidian-canvas-toc/releases/tag/1.4.0)
+
+Click the **search icon** left of the pencil beside **Contents** to find a visible group, card, or heading instantly. Type multiple words to narrow results; press **Enter** to jump to the first match, or **Escape** to clear and close search. Search does not change saved outline ordering or visibility.
 
 Click the **pencil** beside **Contents** to arrange or nest entries. The custom outline is saved per Canvas and never moves the cards themselves. [See the drag-and-drop controls](#customize-the-order-on-a-canvas).
 

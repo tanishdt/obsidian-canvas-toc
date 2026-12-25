@@ -82,6 +82,18 @@ function parseCardText(text) {
   return { headings, firstLine, startsWithHeading };
 }
 
+/** Match any visible TOC entry by case-insensitive, diacritic-insensitive words. */
+function searchTokens(query) {
+  return normalizeSearch(query).split(/\s+/).filter(Boolean);
+}
+function normalizeSearch(value) {
+  return String(value || '').normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase();
+}
+function matchesSearch(label, tokens) {
+  const text = normalizeSearch(label);
+  return tokens.every(token => text.includes(token));
+}
+
 const area = (n) => n.width * n.height;
 
 /** The smallest group that holds the centre of a node, or null. */
@@ -335,6 +347,8 @@ class CanvasTocController {
     this.signature = null;
     this.activeIdx = -1;
     this.open = false;
+    this.searchOpen = false;
+    this.searchPath = null;
     this.editPath = null;
     this.draft = null;
     this.draftHidden = null;
@@ -364,12 +378,47 @@ class CanvasTocController {
     this.toolbar = this.panel.createDiv({ cls: 'ctoc-toolbar' });
     this.header = this.toolbar.createDiv({ cls: 'ctoc-header' });
     this.header.createSpan({ text: 'Contents' });
-    this.pencil = this.header.createEl('button', { cls: 'ctoc-edit-icon' });
+    const headerActions = this.header.createDiv({ cls: 'ctoc-header-actions' });
+    this.searchButton = headerActions.createEl('button', { cls: 'ctoc-search-icon' });
+    this.searchButton.type = 'button';
+    this.searchButton.setAttribute('aria-label', 'Search contents');
+    this.searchButton.setAttribute('aria-expanded', 'false');
+    this.searchButton.title = 'Search contents';
+    setIcon(this.searchButton, 'search');
+    this.searchButton.addEventListener('click', () => this.setSearchOpen(!this.searchOpen, true));
+
+    this.pencil = headerActions.createEl('button', { cls: 'ctoc-edit-icon' });
     this.pencil.setAttribute('type', 'button');
     this.pencil.setAttribute('aria-label', 'Edit outline');
     this.pencil.title = 'Edit outline';
     setIcon(this.pencil, 'pencil');
     this.pencil.addEventListener('click', () => this.startEditing());
+
+    this.searchBox = this.toolbar.createDiv({ cls: 'ctoc-search' });
+    this.searchBox.hidden = true;
+    this.searchInput = this.searchBox.createEl('input', { cls: 'ctoc-search-input' });
+    this.searchInput.type = 'search';
+    this.searchInput.placeholder = 'Find in contents…';
+    this.searchInput.setAttribute('aria-label', 'Find in contents');
+    this.searchInput.setAttribute('autocomplete', 'off');
+    this.searchInput.addEventListener('input', () => this.applySearchFilter(true));
+    this.searchInput.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.isComposing) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        this.setSearchOpen(false, true);
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        const first = [...this.list.children].find(row => row.dataset.idx !== undefined && !row.hidden);
+        first?.click();
+      }
+    });
+    // Avoid Canvas hotkeys while editing the query.
+    this.searchInput.addEventListener('keyup', e => e.stopPropagation());
+    this.searchStatus = this.searchBox.createDiv({ cls: 'ctoc-search-status' });
+    this.searchStatus.setAttribute('role', 'status');
+    this.searchStatus.hidden = true;
 
     this.editor = this.toolbar.createDiv({ cls: 'ctoc-editor' });
     const actions = this.editor.createDiv({ cls: 'ctoc-actions' });
@@ -468,7 +517,7 @@ class CanvasTocController {
       if (!Platform.isMobile) this.setOpen(true);
     };
     const leave = () => {
-      if (Platform.isMobile) return;
+      if (Platform.isMobile || this.searchOpen) return;
       clearTimeout(this.closeTimer);
       this.closeTimer = setTimeout(() => this.setOpen(false), this.plugin.settings.closeDelay);
     };
@@ -525,6 +574,7 @@ class CanvasTocController {
     const path = this.canvasPath();
     if (!path || this.editPath) return;
     clearTimeout(this.closeTimer);
+    this.setSearchOpen(false);
     this.editPath = path;
     this.draft = this.plugin.getOutline(path) ?? null;
     this.draftHidden = new Set(this.plugin.getHiddenEntries(path));
@@ -668,8 +718,44 @@ class CanvasTocController {
     this.root.style.setProperty('--ctoc-right', `${this.plugin.settings.rightOffset}px`);
   }
 
+  setSearchOpen(value, focus = false) {
+    if (value && (this.editPath || !this.canvasPath())) return;
+    clearTimeout(this.closeTimer);
+    this.searchOpen = value;
+    this.searchPath = value ? this.canvasPath() : null;
+    this.searchBox.hidden = !value;
+    this.searchButton.setAttribute('aria-expanded', String(value));
+    if (!value) this.searchInput.value = '';
+    this.applySearchFilter();
+    if (value) {
+      this.setOpen(true);
+      if (focus) this.searchInput.focus({ preventScroll: true });
+    } else if (focus) {
+      this.searchButton.focus({ preventScroll: true });
+    }
+  }
+
+  applySearchFilter(resetScroll = false) {
+    // Filter only the outline rows; Canvas node IDs, rail indices, hidden entries,
+    // and custom parent/order records are untouched.
+    const tokens = this.searchOpen ? searchTokens(this.searchInput.value) : [];
+    let count = 0;
+    for (const row of this.list.children) {
+      const idx = row.dataset.idx;
+      if (idx === undefined) continue;
+      const entry = this.items[Number(idx)];
+      row.hidden = tokens.length > 0 && !matchesSearch(entry?.text, tokens);
+      if (!row.hidden) count++;
+    }
+    this.searchStatus.hidden = !tokens.length;
+    const message = count ? `${count} match${count === 1 ? '' : 'es'}` : 'No matching contents';
+    if (tokens.length && this.searchStatus.textContent !== message) this.searchStatus.textContent = message;
+    if (resetScroll) this.panel.scrollTop = 0;
+  }
+
   setOpen(value) {
     if (!value && this.editPath) return;
+    if (!value && this.searchOpen) this.setSearchOpen(false);
     this.open = value;
     this.root.classList.toggle('is-open', value);
     if (value) this.keepActiveVisible();
@@ -679,6 +765,7 @@ class CanvasTocController {
     const canvas = this.view.canvas;
     if (!canvas || typeof canvas.getData !== 'function' || this.dragKey) return;
     const path = this.canvasPath();
+    if (this.searchOpen && this.searchPath !== path) this.setSearchOpen(false);
     if (this.editPath && this.editPath !== path) {
       this.editPath = this.draft = this.draftHidden = this.selected = null;
     }
@@ -714,6 +801,7 @@ class CanvasTocController {
     this.root.classList.toggle('is-editing', Boolean(this.editPath));
     this.editor.hidden = !this.editPath;
     this.pencil.hidden = Boolean(this.editPath) || !this.canvasPath();
+    this.searchButton.hidden = this.pencil.hidden;
     this.rail.empty();
     this.list.empty();
     if (!visible) return;
@@ -725,6 +813,7 @@ class CanvasTocController {
       setIcon(reopen, 'list');
       reopen.addEventListener('click', (event) => { event.stopPropagation(); this.setOpen(true); });
       this.list.createDiv({ cls: 'ctoc-hidden-hint', text: 'All entries are hidden. Click the pencil to show them again.' });
+      this.applySearchFilter();
       return;
     }
 
@@ -773,6 +862,7 @@ class CanvasTocController {
         });
       }
     });
+    this.applySearchFilter();
     this.paintActive();
     this.paintSelection();
     this.panel.scrollTop = scrollTop;
@@ -837,8 +927,9 @@ class CanvasTocController {
   keepActiveVisible() {
     if (this.editPath) return;
     for (const [box, container] of [[this.rail, this.rail], [this.panel, this.list]]) {
+      if (box === this.panel && this.searchOpen) continue;
       const el = container.children[this.activeIdx];
-      if (!el) continue;
+      if (!el || el.hidden) continue;
       const boxRect = box.getBoundingClientRect();
       const rect = el.getBoundingClientRect();
       const top = box === this.panel ? this.toolbar.getBoundingClientRect().bottom : boxRect.top + 8;

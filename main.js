@@ -306,6 +306,30 @@ function visibleOutline(items, hidden, editing = false) {
   return visible;
 }
 
+/**
+ * Branches are derived from the ordered, visible outline, not Canvas geometry.
+ * A fold hides only contiguous descendants, never the parent or its siblings.
+ * Nested folds are remembered while their ancestor is closed.
+ */
+function foldedOutline(items, collapsed = new Set()) {
+  const branches = new Set();
+  const hidden = new Set();
+  const representative = new Map();
+  let foldedAt = -1;
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (items[i + 1]?.depth > item.depth) branches.add(item.key);
+    if (foldedAt !== -1 && item.depth <= items[foldedAt].depth) foldedAt = -1;
+    if (foldedAt !== -1) {
+      hidden.add(i);
+      representative.set(i, foldedAt);
+    } else if (branches.has(item.key) && collapsed.has(item.key)) {
+      foldedAt = i;
+    }
+  }
+  return { branches, hidden, representative };
+}
+
 function moveOutlineEntry(records, key, target, mode) {
   const parents = new Map(records.map((r) => [r.key, r.parent]));
   if (!parents.has(key) || !parents.has(target) ||
@@ -349,6 +373,9 @@ class CanvasTocController {
     this.open = false;
     this.searchOpen = false;
     this.searchPath = null;
+    this.collapsePath = null;
+    this.collapsed = new Set();
+    this.folded = foldedOutline([]);
     this.editPath = null;
     this.draft = null;
     this.draftHidden = null;
@@ -379,6 +406,17 @@ class CanvasTocController {
     this.header = this.toolbar.createDiv({ cls: 'ctoc-header' });
     this.header.createSpan({ text: 'Contents' });
     const headerActions = this.header.createDiv({ cls: 'ctoc-header-actions' });
+    this.collapseButton = headerActions.createEl('button', { cls: 'ctoc-collapse-icon' });
+    this.collapseButton.type = 'button';
+    this.collapseButton.title = 'Collapse all headings';
+    this.collapseButton.setAttribute('aria-label', this.collapseButton.title);
+    this.protectButtonKeys(this.collapseButton);
+    setIcon(this.collapseButton, 'chevrons-down-up');
+    this.collapseButton.addEventListener('click', event => {
+      event.stopPropagation();
+      this.toggleAllBranches();
+    });
+
     this.searchButton = headerActions.createEl('button', { cls: 'ctoc-search-icon' });
     this.searchButton.type = 'button';
     this.searchButton.setAttribute('aria-label', 'Search contents');
@@ -551,6 +589,12 @@ class CanvasTocController {
       }
       this.jump(Number(item.dataset.idx));
       if (Platform.isMobile) this.setOpen(false);
+    });
+  }
+
+  protectButtonKeys(button) {
+    button.addEventListener('keydown', event => {
+      if (event.key === 'Enter' || event.key === ' ') event.stopPropagation();
     });
   }
 
@@ -735,21 +779,72 @@ class CanvasTocController {
     }
   }
 
+  toggleBranch(key) {
+    if (this.editPath || !this.folded.branches.has(key)) return;
+    if (this.collapsed.has(key)) this.collapsed.delete(key);
+    else this.collapsed.add(key);
+    this.applySearchFilter();
+  }
+
+  toggleAllBranches() {
+    if (this.editPath || !this.folded.branches.size) return;
+    const allClosed = [...this.folded.branches].every(key => this.collapsed.has(key));
+    // One click collapses every branch, the next opens every branch, including
+    // subheadings whose parents were previously closed.
+    this.collapsed = allClosed ? new Set() : new Set(this.folded.branches);
+    this.applySearchFilter();
+  }
+
+  updateDisclosure(button, icon, label, expanded) {
+    if (button.dataset.icon !== icon) {
+      setIcon(button, icon);
+      button.dataset.icon = icon;
+    }
+    button.title = label;
+    button.setAttribute('aria-label', label);
+    if (expanded !== undefined) button.setAttribute('aria-expanded', String(expanded));
+  }
+
   applySearchFilter(resetScroll = false) {
-    // Filter only the outline rows; Canvas node IDs, rail indices, hidden entries,
-    // and custom parent/order records are untouched.
     const tokens = this.searchOpen ? searchTokens(this.searchInput.value) : [];
+    this.folded = foldedOutline(this.items, this.editPath ? new Set() : this.collapsed);
+    const { branches, hidden } = this.folded;
+    const allClosed = branches.size > 0 && [...branches].every(key => this.collapsed.has(key));
+    this.collapseButton.hidden = Boolean(this.editPath) || !this.canvasPath();
+    this.collapseButton.disabled = !branches.size;
+    this.updateDisclosure(this.collapseButton, allClosed ? 'chevrons-up-down' : 'chevrons-down-up',
+      allClosed ? 'Expand all headings' : 'Collapse all headings');
+
+    // A query temporarily finds descendants inside folded branches. Clearing
+    // search restores the fold state; permanent hide/edit settings never change.
     let count = 0;
     for (const row of this.list.children) {
-      const idx = row.dataset.idx;
-      if (idx === undefined) continue;
-      const entry = this.items[Number(idx)];
-      row.hidden = tokens.length > 0 && !matchesSearch(entry?.text, tokens);
+      if (row.dataset.idx === undefined) continue;
+      const idx = Number(row.dataset.idx);
+      const entry = this.items[idx];
+      row.hidden = tokens.length ? !matchesSearch(entry?.text, tokens) : hidden.has(idx);
       if (!row.hidden) count++;
+      const toggle = row.querySelector('.ctoc-branch-toggle');
+      if (toggle) {
+        const expanded = !this.collapsed.has(entry.key);
+        this.updateDisclosure(toggle, expanded ? 'chevron-down' : 'chevron-right',
+          (expanded ? 'Collapse ' : 'Expand ') + entry.text, expanded);
+      }
+    }
+    // The rail remains aligned with the base folded outline even while searching.
+    // Keep original item indices on both rows and ticks for navigation.
+    for (const tick of this.rail.children) {
+      if (tick.dataset.idx !== undefined) tick.hidden = hidden.has(Number(tick.dataset.idx));
+    }
+    if (this.items.length) {
+      const hostH = this.view.contentEl?.clientHeight || 600;
+      const n = Math.max(1, this.items.length - hidden.size);
+      this.root.style.setProperty('--ctoc-tick-h', `${Math.max(4, Math.min(12, Math.floor((hostH * 0.6) / n)))}px`);
     }
     this.searchStatus.hidden = !tokens.length;
     const message = count ? `${count} match${count === 1 ? '' : 'es'}` : 'No matching contents';
     if (tokens.length && this.searchStatus.textContent !== message) this.searchStatus.textContent = message;
+    this.paintActive();
     if (resetScroll) this.panel.scrollTop = 0;
   }
 
@@ -765,6 +860,10 @@ class CanvasTocController {
     const canvas = this.view.canvas;
     if (!canvas || typeof canvas.getData !== 'function' || this.dragKey) return;
     const path = this.canvasPath();
+    if (this.collapsePath !== path) {
+      this.collapsePath = path;
+      this.collapsed.clear();
+    }
     if (this.searchOpen && this.searchPath !== path) this.setSearchOpen(false);
     if (this.editPath && this.editPath !== path) {
       this.editPath = this.draft = this.draftHidden = this.selected = null;
@@ -792,7 +891,7 @@ class CanvasTocController {
   render() {
     const scrollTop = this.panel.scrollTop;
     const focused = this.doc.activeElement;
-    const focusRow = this.editPath && this.list.contains(focused) ? focused.closest('.ctoc-item') : null;
+    const focusRow = this.list.contains(focused) ? focused.closest('.ctoc-item') : null;
     const focusKey = focusRow?.dataset.key;
     const focusAction = focused?.dataset?.ctocAction;
     const n = this.items.length;
@@ -802,6 +901,12 @@ class CanvasTocController {
     this.editor.hidden = !this.editPath;
     this.pencil.hidden = Boolean(this.editPath) || !this.canvasPath();
     this.searchButton.hidden = this.pencil.hidden;
+    this.collapseButton.hidden = this.pencil.hidden;
+    this.folded = foldedOutline(this.items, this.editPath ? new Set() : this.collapsed);
+    // Drop stale/non-parent keys after normal outline changes (not edit mode).
+    if (!this.editPath) for (const key of this.collapsed) {
+      if (!this.folded.branches.has(key)) this.collapsed.delete(key);
+    }
     this.rail.empty();
     this.list.empty();
     if (!visible) return;
@@ -850,16 +955,26 @@ class CanvasTocController {
           'toggle', () => this.toggleVisibility(item.key));
         visibility.disabled = Boolean(inheritedOnly);
       } else {
-        row.createSpan({ text: item.text });
-        row.setAttribute('role', 'button');
-        row.setAttribute('title', item.text);
-        row.tabIndex = 0;
-        row.addEventListener('keydown', (e) => {
-          if (e.key !== 'Enter' && e.key !== ' ') return;
-          e.preventDefault();
-          e.stopPropagation();
-          row.click();
-        });
+        row.classList.add('ctoc-browse-row');
+        if (this.folded.branches.has(item.key)) {
+          const toggle = row.createEl('button', { cls: 'ctoc-branch-toggle' });
+          toggle.type = 'button';
+          toggle.dataset.ctocAction = 'disclosure';
+          this.protectButtonKeys(toggle);
+          toggle.addEventListener('click', event => {
+            event.stopPropagation();
+            this.toggleBranch(item.key);
+          });
+          // Native buttons independently support Enter/Space, without zooming
+          // the card when the user is only changing its disclosure state.
+        } else {
+          row.createSpan({ cls: 'ctoc-branch-spacer' }).setAttribute('aria-hidden', 'true');
+        }
+        const label = row.createEl('button', { cls: 'ctoc-row-link', text: item.text });
+        label.type = 'button';
+        label.title = item.text;
+        label.dataset.ctocAction = 'navigate';
+        this.protectButtonKeys(label);
       }
     });
     this.applySearchFilter();
@@ -916,11 +1031,17 @@ class CanvasTocController {
     }
   }
 
+  activeDisplayIndex(container) {
+    const original = container.children[this.activeIdx];
+    if (original && !original.hidden) return this.activeIdx;
+    return this.folded.representative.get(this.activeIdx) ?? this.activeIdx;
+  }
+
   paintActive() {
     for (const container of [this.rail, this.list]) {
       container.querySelectorAll('.is-active').forEach((el) => el.classList.remove('is-active'));
-      const el = container.children[this.activeIdx];
-      if (el) el.classList.add('is-active');
+      const el = container.children[this.activeDisplayIndex(container)];
+      if (el && !el.hidden) el.classList.add('is-active');
     }
   }
 
@@ -928,7 +1049,7 @@ class CanvasTocController {
     if (this.editPath) return;
     for (const [box, container] of [[this.rail, this.rail], [this.panel, this.list]]) {
       if (box === this.panel && this.searchOpen) continue;
-      const el = container.children[this.activeIdx];
+      const el = container.children[this.activeDisplayIndex(container)];
       if (!el || el.hidden) continue;
       const boxRect = box.getBoundingClientRect();
       const rect = el.getBoundingClientRect();
@@ -941,8 +1062,15 @@ class CanvasTocController {
   step(delta) {
     const n = this.items.length;
     if (!n) return;
-    const from = this.activeIdx < 0 ? (delta > 0 ? -1 : 0) : this.activeIdx;
-    this.jump((from + delta + n) % n);
+    const active = this.folded.representative.get(this.activeIdx) ?? this.activeIdx;
+    const from = active < 0 ? (delta > 0 ? -1 : 0) : active;
+    for (let offset = 1; offset <= n; offset++) {
+      const idx = (from + delta * offset + n * 2) % n;
+      if (!this.folded.hidden.has(idx)) {
+        this.jump(idx);
+        return;
+      }
+    }
   }
 
   jump(idx, fromEditor = false) {

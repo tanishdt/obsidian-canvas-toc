@@ -4,9 +4,11 @@ An Obsidian plugin that lists groups, cards, and headings in a Canvas outline. S
 
 ## Latest release
 
-[1.4.0](https://github.com/tanishdt/obsidian-canvas-toc/releases/tag/1.4.0)
+[1.5.0](https://github.com/tanishdt/obsidian-canvas-toc/releases/tag/1.5.0)
 
-Click the **search icon** left of the pencil beside **Contents** to find a visible group, card, or heading instantly. Type multiple words to narrow results; press **Enter** to jump to the first match, or **Escape** to clear and close search. Search does not change saved outline ordering or visibility.
+The outline starts fully expanded. Click the chevron beside a parent heading, card, or group to fold or unfold its descendants; nested sections can each be folded independently. The new **expand/collapse all** icon immediately left of search switches between an entirely collapsed and entirely expanded outline. Collapse is a temporary viewing preference for the open Canvas (not the saved hide or order setting), and opening another Canvas starts expanded. Clicking the label still navigates to that entry.
+
+Click the **search icon** left of the pencil beside **Contents** to find a visible group, card, or heading instantly. Type multiple words to narrow results; press **Enter** to jump to the first match, or **Escape** to clear and close search. Search finds matches inside collapsed branches too. Clear the query to restore the folded view. Search does not change saved outline ordering or visibility.
 
 Click the **pencil** beside **Contents** to arrange or nest entries. The custom outline is saved per Canvas and never moves the cards themselves. [See the drag-and-drop controls](#customize-the-order-on-a-canvas).
 

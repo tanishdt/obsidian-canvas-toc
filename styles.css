@@ -159,7 +159,8 @@
 
 .ctoc-header-actions { display: flex; align-items: center; gap: 2px; }
 .ctoc-header .ctoc-edit-icon,
-.ctoc-header .ctoc-search-icon {
+.ctoc-header .ctoc-search-icon,
+.ctoc-header .ctoc-collapse-icon {
   width: 28px;
   height: 28px;
   padding: 4px;
@@ -170,8 +171,55 @@
 
 .ctoc-header .ctoc-edit-icon:hover,
 .ctoc-header .ctoc-search-icon:hover,
+.ctoc-header .ctoc-collapse-icon:hover:not(:disabled),
 .ctoc-header .ctoc-search-icon[aria-expanded="true"] { color: var(--text-normal); }
+.ctoc-header .ctoc-collapse-icon:disabled { opacity: .35; cursor: default; }
 .ctoc-search { padding: 0 6px 5px; }
+
+/* A disclosure action and the navigation action are separate native buttons. */
+.ctoc-browse-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding-block: 1px;
+}
+.ctoc .ctoc-branch-toggle, .ctoc .ctoc-branch-spacer {
+  flex: 0 0 22px;
+  width: 22px;
+  height: 24px;
+  box-sizing: border-box;
+}
+.ctoc button.ctoc-branch-toggle {
+  min-width: 22px;
+  padding: 3px;
+  color: var(--text-muted);
+  background: transparent;
+  box-shadow: none;
+}
+.ctoc button.ctoc-branch-toggle:hover { color: var(--text-normal); background: var(--background-modifier-hover); }
+.ctoc button.ctoc-branch-toggle svg { width: 15px; height: 15px; }
+.ctoc button.ctoc-row-link {
+  display: block;
+  flex: 1 1 auto;
+  min-width: 0;
+  width: 100%;
+  height: auto;
+  padding: 3px 0;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: transparent;
+  box-shadow: none;
+}
+.ctoc button.ctoc-branch-toggle:focus-visible,
+.ctoc button.ctoc-row-link:focus-visible,
+.ctoc button.ctoc-collapse-icon:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: -2px;
+}
 .ctoc-search-input { width: 100%; min-width: 0; box-sizing: border-box; }
 .ctoc-search-status { padding: 3px 1px 0; color: var(--text-muted); font-size: var(--font-ui-smaller); }
 .ctoc [hidden] { display: none; }
